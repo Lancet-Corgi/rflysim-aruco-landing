@@ -1,0 +1,129 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<root BTCPP_format="4" main_tree_to_execute="FullCompetition">
+  
+  <BehaviorTree ID="FullCompetition">
+    <Sequence name="MainLoop">
+      <!-- 1. 起飞 -->
+      <Takeoff goal="0.0;0.0;1.0"/>
+      <!-- 2. 移动到起始位置 -->
+      <GoTo goal="0.0;-1.0;1.0"/>
+      <!-- 3. 等待飞机停稳（仿真环境下飞机检测帧率较低，会取运动中的检测结果作为参考，导致不稳定） -->
+      <Delay delay_msec="2000">
+        <AlwaysSuccess/>
+      </Delay>
+      <!-- 4. 识别方框位置 -->
+      <TargetLocator object_name="square_frame" object_width="1.25" object_height="1.25" occlusion_direction="right" expected_pos="3.0;-1.2;1.0" z_tolerance="0.5" position_3d="{frame_center}" filter_window_size="20"/>
+      <!-- 5. 规划穿过方框 -->
+      <PlanningControl goal="{frame_center}" offset_z="1.0" final_position="{planning_end_pos}"/>
+      <!-- 6. 到达目标点并检测二维码 -->
+      <GoTo goal="4.1;0.0;1.8"/>
+      <Parallel success_count="2" failure_count="1">
+        <GoTo goal="4.1;0.0;1.8"/>
+        <ArucoDetector aruco_id="{detected_aruco_id}"/>
+      </Parallel>
+      <!-- 7. 旋转180度 -->
+      <GoTo goal="4.1;0.0;1.8" yaw="3.14159"/>
+      <!-- 8. 返回规划终点 -->
+      <GoTo goal="{planning_end_pos}"/>
+      <!-- 9. 反向到达方框中心 -->
+      <PlanningControl goal="{frame_center}"/>
+      <!-- 10. 机体系前进20cm -->
+      <GoTo goal="0.2;0.0;0.0" frame="1"/>
+      <!-- 11. 规划返回起始位置 -->
+      <PlanningControl goal="0.0;-0.8;1.0"/>
+      <!-- 12. 旋转朝向气球 -->
+      <GoTo goal="0.0;-0.8;0.5" yaw="-1.570796"/>
+      <!-- 12.5 等待气球进入合适位置（中间偏右，不能太偏左） -->
+      <WaitForHorizontalPosition object_name="red_balloon" x_min_ratio="0.3" x_max_ratio="0.95" timeout="120"/>
+      <!-- 13. 跟踪并撞击气球 -->
+      <!-- 超时后 Timeout 返回 FAILURE，ForceSuccess 将其转为 SUCCESS -->
+      <ForceSuccess>
+        <Timeout msec="50000">
+          <Parallel success_count="1" failure_count="1">
+            <!-- 持续跟踪：实时计算气球像素坐标 -->
+            <TargetTracker 
+                object_name="red_balloon"
+                confidence_threshold="0.8"
+                pixel_target="{balloon_pixel}" />
+            
+            <!-- 视觉伺服：四阶段PD控制 -->
+            <VisualServo 
+                pixel_target="{balloon_pixel}"
+                kd_y="0.0008"
+                kd_z="0.0005"
+                k_p_yaw="0.0004"
+                kd_yaw="0.0005"
+                center_tolerance="0.25"
+                approach_area_threshold = "0.2" />
+          </Parallel>
+        </Timeout>
+      </ForceSuccess>
+      <!-- ========== 第二项：扎破气球后返航 + 重新识别二维码 + 视觉伺服降落 ========== -->
+
+      <!-- 14. 升到安全高度并退回原航路终点（起降点上方）。
+               1.8m 高于方框顶边，同时仍在 launch 里 safety/z_max=2.0 的范围内。 -->
+      <GoTo goal="0.0;-0.8;1.8" yaw="0.0"/>
+
+      <!-- 15. 在起降区把高度降回原来的穿框高度（方框中心约 1.0m，
+               不能带着 1.8m 的高度直接去撞框的上横梁）。 -->
+      <GoTo goal="0.0;-0.8;1.0" yaw="0.0"/>
+
+      <!-- 16. 沿去程的规划航路反向穿过方框。
+               offset_z=1.0 让规划终点落在框的另一侧，不会停在框里；
+               这一段必须用 PlanningControl 绕障规划，不能换成直线 GoTo。 -->
+      <PlanningControl goal="{frame_center}" offset_z="1.0"/>
+
+      <!-- 17. 飞到二维码上方的识别等待位置，同时把机头转回 0 度（航向对准走廊） -->
+      <GoTo goal="4.1;0.0;1.8" yaw="0.0"/>
+
+      <!-- 18. 一边持续检测二维码，一边做视觉伺服对准和缓慢下降，最后交给 Land 接地。
+               ArucoDetector 用 continuous=true 一直刷新 {aruco_pixel}/{aruco_angle}，
+               所以降落用的是「本次返航后新检测到」的像素值，不是去程的旧值。
+
+               参数说明（调试时主要改这几个）：
+                 align_tol_m       水平对准判据(米)，小于它才算对准
+                 align_stable_time 连续对准多久才允许开始下降(s)
+                 data_hold         检测短暂丢帧多久内沿用上一帧(s)，避免一丢帧就停车
+                 descend_speed     下降速度(m/s)
+                 search_delay      真丢失多久后才开始转身搜索(s)，调大可以减少"原地转圈"
+                 yaw_align         是否用二维码朝向修正机头
+                 yaw_max_correction 航向最多修正多少弧度，防止大幅打转 -->
+      <Parallel success_count="1" failure_count="1">
+        <Sequence>
+          <VisualServoLand pixel_target="{aruco_pixel}"
+                           marker_angle="{aruco_angle}"
+                           align_tol_m="0.07"
+                           align_stable_time="0.4"
+                           data_hold="1.0"
+                           descend_speed="0.15"
+                           freeze_alt="0.45"
+                           max_horizontal_speed="0.40"
+                           max_vz="0.35"
+                           min_altitude="0.30"
+                           max_altitude="2.00"
+                           search_delay="5.0"
+                           search_yaw_rate="0.70"
+                           search_amplitude="0.35"
+                           lost_handover_alt="0.55"
+                           yaw_align="true"
+                           yaw_tol="0.08"
+                           yaw_max_correction="0.80"
+                           timeout="300"/>
+          <Land/>
+        </Sequence>
+        <ArucoDetector continuous="true"
+                       timeout="0"
+                       show_debug="true"
+                       target_id="-1"
+                       marker_size="0.5"
+                       aruco_id="{aruco_live_id}"
+                       pixel_target="{aruco_pixel}"
+                       marker_angle="{aruco_angle}"
+                       distance="{aruco_dist}"/>
+      </Parallel>
+
+      <!-- ========== 第二项结束 ========== -->
+    </Sequence>
+  </BehaviorTree>
+
+</root>

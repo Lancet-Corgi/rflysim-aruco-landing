@@ -1,0 +1,17 @@
+# 仿真环境产物：可由源码重新生成，不要提交
+build/
+devel/
+install/
+*.so
+*.o
+*.a
+*.log
+
+# 课程原始工程包（体积大，且不属于本仓库）
+28com_uav.zip
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
